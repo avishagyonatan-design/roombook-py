@@ -3,6 +3,8 @@
 The code around them runs, but it has bugs, like any first draft. Nothing here tells you where they are.
 """
 
+AFTERNOON = "13:00"         # the scripted bots and most first drafts bid in the morning (09:00-12:00)
+
 
 def play(game, phase):
     """The arena calls this twice a day: first with phase "bids", then with phase "trading"."""
@@ -14,42 +16,54 @@ def bid_for_today(game):
     market = game.see_market()
     status = game.my_status()
     today = market["round"] - 1                       # needs count the days from 0 (Sunday)
-    for need in status["needs"]:
-        if need["day"] != today:
-            continue
-        room = choose_room(need, market["rooms"])
+    todays = [n for n in status["needs"] if n["day"] == today]
+    todays.sort(key=lambda n: -n["value"])           # R4: at most 2 bookings a day, so the 2 most valuable
+    taken = []                                         # (room_id, start, end) of the bids I placed today
+    for need in todays[:2]:
+        room, start = choose_room_and_start(need, market["rooms"], taken)
         if room is None:
             continue
-        start = choose_start(need, room)
-        credits = choose_credits(need, status)
-        if start is None or credits < 1:
+        status = game.my_status()                     # fresh: my earlier bids today hold credits too
+        credits = choose_credits(need, status, today)
+        if credits < 1:
             continue
-        game.place_bid(room["room_id"], start, add_minutes(start, need["minutes"]), credits)
+        end = add_minutes(start, need["minutes"])
+        result = game.place_bid(room["room_id"], start, end, credits)
+        if result.get("ok"):
+            taken.append((room["room_id"], start, end))
 
 
-def choose_room(need, rooms):
-    """Return one of `rooms`, or None to skip this need.
-
-    need: {"minutes": 90, "group_size": 5, "screen": True, "value": 30, ...}
-    room: {"room_id": "R103", "capacity": 6, "has_screen": True, "free_30min_starts": ["08:00", "08:30", ...]}
-    """
-    # TODO 1. Must: the room covers the need (rules/core-rules.md, "Score").
-    # You decide: which room, when several fit?  (fits() below may help)
-    return None
-
-
-def choose_start(need, room):
-    """Return a start time such as "10:00", or None."""
-    # TODO 2. Must: the room is free from the start to the end of the booking.
-    # You decide: which hour? Where will the other players be?  (is_free() below may help)
-    return None
+def choose_room_and_start(need, rooms, taken):
+    """TODO 1 + 2: the fitting room with the most free time today, at an afternoon hour if it can."""
+    options = []
+    for room in rooms:
+        if not fits(need, room):
+            continue
+        start = choose_start(need, room, taken)
+        if start is not None:
+            options.append((room, start))
+    if not options:
+        return None, None
+    room, start = max(options, key=lambda o: len(o[0]["free_30min_starts"]))
+    return room, start
 
 
-def choose_credits(need, status):
-    """Return how many credits to bid: a whole number. 0 means no bid."""
-    # TODO 3. Must: never more than you can pay.
-    # You decide: what is this need worth to you? A credit you keep is worth points too.
-    return 0
+def choose_start(need, room, taken):
+    """TODO 2: the first free start from 13:00; if there is none, the first free start of the day."""
+    starts = [s for s in room["free_30min_starts"]
+              if is_free(room, s, need["minutes"]) and not clashes(room, s, need["minutes"], taken)]
+    afternoon = [s for s in starts if s >= AFTERNOON]
+    if afternoon:
+        return afternoon[0]
+    return starts[0] if starts else None
+
+
+def choose_credits(need, status, today):
+    """TODO 3: a third of the need's value, never more than its share of the credits I can still spend."""
+    free = status["balance"] - status["open_bids_credits"]
+    still_ahead = sum(n["value"] for n in status["needs"] if n["day"] >= today)
+    share = free * need["value"] // max(still_ahead, need["value"])
+    return max(0, min(need["value"] // 3, share, free))
 
 
 def fits(need, room):
@@ -63,6 +77,12 @@ def is_free(room, start, minutes):
         if add_minutes(start, passed) not in room["free_30min_starts"]:
             return False
     return True
+
+
+def clashes(room, start, minutes, taken):
+    """Would this booking overlap a bid I already placed today for the same room?"""
+    end = add_minutes(start, minutes)
+    return any(r == room["room_id"] and start < e and s < end for r, s, e in taken)
 
 
 def add_minutes(start, minutes):
