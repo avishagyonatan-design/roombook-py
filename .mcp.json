@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "roombook": {
+      "type": "stdio",
+      "command": ".venv/Scripts/python.exe",
+      "args": [
+        "mcp/server.py"
+      ],
+      "env": {
+        "ROOMBOOK_DATA": ".mcp-data"
+      }
+    }
+  }
+}
