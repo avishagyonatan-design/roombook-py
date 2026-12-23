@@ -83,7 +83,8 @@ def cancel_booking(booking_id: str) -> dict:
 def find_free_rooms(
     day: str, start_time: str, group_size: int = 1, minutes: int = 60, needs_screen: bool = False
 ) -> list[dict]:
-    """Every room that fits the group and is free on day (YYYY-MM-DD) from start_time (HH:MM) for `minutes`, in one call."""
+    """Every room that fits the group and is free on day (YYYY-MM-DD) from start_time (HH:MM)
+    for `minutes`, in one call."""
     d = date.fromisoformat(day)
     start = datetime.combine(d, datetime.strptime(start_time, "%H:%M").time())
     return [
