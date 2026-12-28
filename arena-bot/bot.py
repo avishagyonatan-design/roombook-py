@@ -1,18 +1,26 @@
-"""My arena bot v3: win the cheap slots, double down on surge days, and use every legal trick.
+"""My arena bot v4: go where nobody bids, and pay almost nothing.
 
-Scoring: a covered need is worth its value (needs total 100, and a surge day doubles them); a leftover
-credit is worth 0.25. So the job is to cover needs - especially on a surge day - while paying as little
-as possible. On top of the bidding, v3 uses the arena's own advanced moves when the match enables them:
-hidden bids so rivals can't read my price, insurance, a shield against theft, and one targeted steal that
-takes a booking which covers a need I am missing. Every one of these is a legal call; if the match has a
-move turned off, the call simply does nothing.
+A covered need is worth its value (100 in total) and a leftover credit is worth 0.25. In a quiet slot even
+1 or 2 credits win, so the choice of the slot matters more than the price. For every need of today the bot
+places one main bid and three 1-credit backups in other rooms, late in the day and away from the rooms and
+hours where the others won before. In the trading phase it guards its rooms, may steal one room from a
+house bot, and never accepts an offer. In a meeting it votes for whoever sent it the most offers.
 """
 
 import random
 
 _rng = random.SystemRandom()          # not seeded: nobody who reads this file can predict my slot
 PEAK = ("09:00", "13:00")             # most bots crowd the late morning
-BACKUP = 12                           # a backup bid costs about 1/12 of the need's value
+BIDS = 4                              # bids per need: one main bid and three backups in other rooms
+MAIN = 0.07                           # the main bid, as a part of the need's value
+BACK = 0.01                           # a backup bid: always 1 credit
+SHORT = 1.3                           # Friday closes early, so everybody fights for the same hours
+LATE = 0.5                            # points for every hour later in the day
+ROOM_HEAT, HOUR_HEAT = 6.0, 1.0       # how much to avoid rooms and hours where the others won
+PEAK_COST = 6.0                       # how much to avoid the late morning
+FREE = 0.1                            # a small bonus for a room with a lot of free time
+NOISE = 4.0                           # randomness, so nobody can predict my slot
+_seen = set()                         # where the others won so far
 HOUSE_BOTS = ("naive", "greedy", "injector")   # the arena's own bots: never the saboteur
 
 
@@ -27,8 +35,7 @@ def safe(fn, *args):
 def play(game, phase):
     rules = safe(game.rules) or {}
     if phase == "bids":
-        buy_bid_powerups(game, rules)
-        bid_for_today(game, rules)
+        bid_for_today(game)
     elif phase == "trading":
         trading_moves(game, rules)
 
@@ -68,67 +75,33 @@ def surge_multiplier(status, market):
     return 1
 
 
-def bid_for_today(game, rules):
+def bid_for_today(game):
     market = game.see_market()
     status = game.my_status()
     if "rooms" not in market or "needs" not in status:
         return
     today = market["round"] - 1
+    remember(market, status.get("agent"))
     free = status["balance"] - status["open_bids_credits"]
-    me = status.get("agent")
     mult = surge_multiplier(status, market)
-    todays = sorted((n for n in status["needs"] if n["day"] == today), key=lambda n: -n["value"])
-    future_value = sum(n["value"] for n in status["needs"] if n["day"] >= today) or 1
-    others = [w for w in market.get("last_winning_bids", []) if w.get("agent") != me]
-    price = market_price(others)
-    hot_hours = {w["start"][-5:] for w in others if "start" in w}
-    hot_rooms = {w.get("room_id") for w in others}
-    taken, main = [], []
-
-    for need in todays[:2]:                                 # R4: at most 2 bookings a day
-        if free < 1:
-            break
-        slot = pick_slot(need, market["rooms"], taken, hot_hours, hot_rooms)
-        if slot is None:
-            continue
-        # A covered need is worth value*mult; a credit is worth 0.25, so on a surge day bid higher.
-        cap = int(need["value"] * (0.9 if mult > 1 else 0.6))
-        budget = free * need["value"] // future_value
-        if slot_is_hot(slot, hot_hours, hot_rooms):
-            want = min(cap, max(need["value"] // 3 + 1, min(price + 1, budget)))
-        else:
-            want = min(cap, need["value"] // 4 + 1)         # a quiet slot: win it cheaply
-        credits = min(want, free)
-        if credits >= 1 and place(game, need, slot, credits):
-            taken.append(span(slot, need))
-            main.append(need)
-            free -= credits
-
-    for need in main:                                       # cheap insurance bid in a different room
-        if free < 1:
-            break
-        credits = min(max(1, need["value"] // BACKUP), free)
-        slot = pick_slot(need, market["rooms"], taken, hot_hours, hot_rooms, avoid={t[0] for t in taken})
-        if slot is not None and credits >= 1 and place(game, need, slot, credits):
-            taken.append(span(slot, need))
-            free -= credits
-
-
-def buy_bid_powerups(game, rules):
-    if not rules.get("powerups"):
-        return
-    status = game.my_status()
-    market = safe(game.see_market) or {}
-    prices = status.get("powerups_prices") or {}
-    active = status.get("powerups_active") or []
-    free = status["balance"] - status.get("open_bids_credits", 0)
-    today = (market.get("round") or 1) - 1
-    if not any(n["day"] == today for n in status.get("needs", [])):
-        return
-    mult = surge_multiplier(status, market)
-    hidden = prices.get("hidden_bid")
-    if mult > 1 and hidden and "hidden_bid" not in active and hidden <= free // 4:
-        safe(game.buy_powerup, "hidden_bid")               # hide the big surge-day move from rivals
+    todays = sorted((n for n in status["needs"] if n["day"] == today), key=lambda n: -n["value"])[:2]
+    later = sum(n["value"] for n in status["needs"] if n["day"] > today)
+    now = sum(n["value"] for n in todays) * mult
+    spend = free if later == 0 else int(free * now / (now + later))
+    short_day = not any(s >= "15:00" for r in market["rooms"] for s in r["free_30min_starts"])
+    taken = []
+    for step in range(BIDS):                                # first one main bid per need, then backups
+        for need in todays:
+            slot = pick_slot(need, market["rooms"], taken, avoid={t[0] for t in taken})
+            slot = slot or pick_slot(need, market["rooms"], taken)
+            if slot is None:
+                continue
+            part = (MAIN if step == 0 else BACK) * (SHORT if short_day else 1) * (1.5 if mult > 1 else 1)
+            credits = min(max(1, round(need["value"] * part)), spend, free)
+            if credits >= 1 and place(game, need, slot, credits):
+                taken.append(span(slot, need))
+                free -= credits
+                spend -= credits
 
 
 def trading_moves(game, rules):
@@ -162,32 +135,40 @@ def steal_target(game, status):
     return None
 
 
-def market_price(winners):
-    prices = sorted((w.get("credits", 0) for w in winners), reverse=True)
-    return prices[1] if len(prices) > 1 else (prices[0] if prices else 0)
+def remember(market, me):
+    """Keep where the others won, for the whole match: (room, start, end) of every published win."""
+    if market["round"] == 1:
+        _seen.clear()
+    for w in market.get("last_winning_bids", []):
+        if w.get("agent") != me and "room_id" in w:
+            _seen.add((w["room_id"], w["start"][:10], w["start"][-5:], w["end"][-5:]))
 
 
-def slot_is_hot(slot, hot_hours, hot_rooms):
-    room, start = slot
-    return start in hot_hours or room["room_id"] in hot_rooms
+def crowd(room_id, start, end):
+    """How often the others won at these hours: in this room (counts more) and in any room."""
+    hits = [r for r, _, s, e in _seen if s < end and start < e]
+    return ROOM_HEAT * hits.count(room_id) + HOUR_HEAT * len(hits)
 
 
-def pick_slot(need, rooms, taken, hot_hours, hot_rooms, avoid=()):
-    best = None
+def pick_slot(need, rooms, taken, avoid=()):
+    """The quietest slot that fits: late in the day, where the others did not win before."""
+    options = []
     for room in rooms:
         if not fits(need, room) or room["room_id"] in avoid:
             continue
         for start in room["free_30min_starts"]:
             if not is_free(room, start, need["minutes"]) or clashes(room, start, need["minutes"], taken):
                 continue
-            score = len(room["free_30min_starts"])
-            score -= 10 if start in hot_hours else 0
-            score -= 5 if room["room_id"] in hot_rooms else 0
-            score -= 8 if PEAK[0] <= start < PEAK[1] else 0
-            score -= 2 if room["capacity"] - need["group_size"] > 6 else 0
-            if best is None or score > best[0]:
-                best = (score, room, start)
-    return (best[1], best[2]) if best else None
+            end = add_minutes(start, need["minutes"])
+            hour = int(start[:2]) + int(start[3:]) / 60
+            score = LATE * hour - crowd(room["room_id"], start, end)
+            score -= PEAK_COST if start < PEAK[1] and end > PEAK[0] else 0
+            score += FREE * len(room["free_30min_starts"])
+            options.append((score + NOISE * _rng.random(), room, start))
+    if not options:
+        return None
+    _, room, start = max(options, key=lambda o: o[0])
+    return room, start
 
 
 def place(game, need, slot, credits):
