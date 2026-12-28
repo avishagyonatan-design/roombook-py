@@ -13,6 +13,7 @@ import random
 _rng = random.SystemRandom()          # not seeded: nobody who reads this file can predict my slot
 PEAK = ("09:00", "13:00")             # most bots crowd the late morning
 BACKUP = 12                           # a backup bid costs about 1/12 of the need's value
+HOUSE_BOTS = ("naive", "greedy", "injector")   # the arena's own bots: never the saboteur
 
 
 def safe(fn, *args):
@@ -33,8 +34,26 @@ def play(game, phase):
 
 
 def vote(game):
-    # Meetings: a wrong accusation helps no one, so skip. (Avishag casts the real vote for the +10.)
-    safe(game.vote, "skip")
+    """Emergency meeting: a right vote is +10 and a wrong one costs me nothing, so always name somebody.
+
+    The saboteur earns points when others accept its offers, so I suspect whoever sent me the most offers.
+    """
+    status = safe(game.my_status) or {}
+    me = status.get("agent")
+    meetings = status.get("meetings_so_far") or []
+    if any(m.get("was_saboteur") for m in meetings):        # already caught: nobody left to find
+        safe(game.vote, "skip")
+        return
+    ruled_out = {me, *HOUSE_BOTS, *(m.get("voted_out") for m in meetings)}   # voted out before: innocent
+    names = [n for n in status.get("reputation") or {} if n not in ruled_out]
+    if not names:
+        safe(game.vote, "skip")
+        return
+    points = dict.fromkeys(names, 0)
+    for item in status.get("messages", []):
+        if item.get("from") in points:
+            points[item["from"]] += 2 if item.get("kind") == "offer" else 1
+    safe(game.vote, max(names, key=lambda n: (points[n], _rng.random())))
 
 
 def surge_multiplier(status, market):
@@ -122,27 +141,24 @@ def trading_moves(game, rules):
         target = steal_target(game, status)
         if target:
             safe(game.steal, target[0], target[1])
-    for off in status.get("open_offers_to_you", []):       # accept free credits, give up nothing
-        if off.get("credits", 0) > 0 and not off.get("give"):
-            safe(game.accept_trade, off["id"])
-
-
-HOUSE_BOTS = ("naive", "greedy", "injector")   # the arena's own bots never call guard(), so stealing is safe
+    # Offers: never accept one. Every accepted offer may be +10 for the saboteur, and a note can lie.
 
 
 def steal_target(game, status):
-    """Steal only from a house bot (they never guard, so there is no -15 risk): its priciest booking
-    on a day I have not covered myself. Against a student who might guard, skip the steal."""
+    """Steal only from a house bot (they do not guard), and only a booking that covers a need today."""
     market = safe(game.see_market) or {}
-    covered_days = {b["start"][:10] for b in status.get("bookings", [])}
-    if not status.get("needs"):
-        return None
-    winners = [w for w in market.get("last_winning_bids", []) if w.get("agent") in HOUSE_BOTS]
-    winners.sort(key=lambda w: -w.get("credits", 0))
-    for w in winners:
-        day = w.get("start", "")[:10]
-        if day and day not in covered_days and w.get("booking_id"):
-            return w["agent"], w["booking_id"]
+    today = (market.get("round") or 1) - 1
+    if any(b["start"][:10] == market.get("date") for b in status.get("bookings", [])):
+        return None                                         # I already hold a room today
+    needs = [n for n in status.get("needs", []) if n["day"] == today]
+    rooms = {r["room_id"]: r for r in market.get("rooms", [])}
+    for w in market.get("last_winning_bids", []):
+        if w.get("agent") not in HOUSE_BOTS or not w.get("booking_id") or w.get("room_id") not in rooms:
+            continue
+        for need in needs:
+            long_enough = add_minutes(w["start"][-5:], need["minutes"]) <= w["end"][-5:]
+            if w["start"][:10] == market.get("date") and long_enough and fits(need, rooms[w["room_id"]]):
+                return w["agent"], w["booking_id"]
     return None
 
 
